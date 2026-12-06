@@ -130,14 +130,21 @@
   function stopNativeMovement(controller) {
     if (!controller) return;
     var me = controller.me;
+    var wasMoving = me.isMoving;
+    var wasBoosting = me.isBoosting;
     // The game's own _movePlayer() exits before applying directional movement
     // when isMoving is false. Flight then integrates x/y itself.
     me.isMoving = false;
     me.isBoosting = false;
     me.speed = 0;
     var broadcaster = controller.stage.broadcaster;
-    try { if (broadcaster && typeof broadcaster.move === 'function') broadcaster.move(false); } catch (_) {}
-    try { if (broadcaster && typeof broadcaster.boost === 'function') broadcaster.boost(false); } catch (_) {}
+    // Send stop commands only on the transition, not every animation frame.
+    try {
+      if (wasMoving !== false && broadcaster && typeof broadcaster.move === 'function') broadcaster.move(false);
+    } catch (_) {}
+    try {
+      if (wasBoosting !== false && broadcaster && typeof broadcaster.boost === 'function') broadcaster.boost(false);
+    } catch (_) {}
   }
 
   function resetVelocity() {
@@ -306,7 +313,6 @@
         stopNativeMovement(controller);
         var result = updateFlight(controller, dt);
         var me = controller.me;
-        var percent = Math.round(Math.min(1, result.speed / result.maxSpeed) * 100);
         setStatus('FLIGHT ACTIVE  ·  X ' + Math.round(me.x) +
           '  Y ' + Math.round(me.y) + '  SPEED ' + Math.round(result.speed) +
           (boostHeld ? '  BOOST' : ''));
