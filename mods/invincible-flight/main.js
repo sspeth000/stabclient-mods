@@ -14,16 +14,13 @@
   var axis = { x: 0, y: 0 };
   var raf = 0;
   var lastFrameTime = 0;
-  var currentSpeed = 0;
-  var lastAim = null;
-  var sentMove = false;
-  var sentBoost = false;
-  var savedSpeed = window.__playerSpeed;
-  var hadSavedSpeed = Object.prototype.hasOwnProperty.call(window, '__playerSpeed');
-  var BASE_SPEED = Number(savedSpeed) > 0 ? Number(savedSpeed) : 8;
-  var MAX_FLIGHT_SPEED = 260;
+  var flightVX = 0;
+  var flightVY = 0;
+  var FLIGHT_SPEED = 260;
+  var BOOST_SPEED = 520;
   var ACCELERATION = 1800;
   var BRAKING = 1400;
+  var DEADZONE = 0.12;
 
   var root = document.createElement('div');
   root.id = MOD_ID + '-root';
@@ -117,52 +114,65 @@
 
   function getController() {
     var stage = window.__stageControl;
-    if (!stage || !stage.gameStarted || !stage.myPlayer || !stage.broadcaster) return null;
-    var broadcaster = stage.broadcaster;
-    if (typeof broadcaster.aim !== 'function' ||
-        typeof broadcaster.move !== 'function' ||
-        typeof broadcaster.boost !== 'function') return null;
-    return { stage: stage, player: stage.myPlayer, broadcaster: broadcaster };
+    var player = stage && stage.myPlayer;
+    var logic = stage && stage.broadcaster && stage.broadcaster.gameLogic;
+    var me = logic && logic.players && player && logic.players[player.id];
+    if (!stage || !stage.gameStarted || !player || !logic || !me) return null;
+    return { stage: stage, player: player, logic: logic, me: me };
   }
 
-  function sendMove(value) {
-    var controller = getController();
-    if (!controller || sentMove === value) return;
-    sentMove = value;
-    try { controller.broadcaster.move(value); } catch (error) {
-      setStatus('Movement control unavailable');
-    }
+  function moveToward(value, target, amount) {
+    if (value < target) return Math.min(value + amount, target);
+    if (value > target) return Math.max(value - amount, target);
+    return target;
   }
 
-  function sendBoost(value) {
-    var controller = getController();
-    if (!controller || sentBoost === value) return;
-    sentBoost = value;
-    try { controller.broadcaster.boost(value); } catch (error) {
-      setStatus('Boost control unavailable');
-    }
-  }
-
-  function aim() {
-    if (!enabled) return;
-    var controller = getController();
+  function stopNativeMovement(controller) {
     if (!controller) return;
-    var magnitude = Math.hypot(axis.x, axis.y);
-    if (magnitude < 0.04) return;
-    var angle = Math.atan2(axis.y, axis.x) * 180 / Math.PI;
-    if (lastAim === null || Math.abs(((angle - lastAim + 540) % 360) - 180) > 0.5) {
-      lastAim = angle;
-      try { controller.broadcaster.aim(angle); } catch (error) {
-        setStatus('Direction control unavailable');
-      }
-    }
+    var me = controller.me;
+    // The game's own _movePlayer() exits before applying directional movement
+    // when isMoving is false. Flight then integrates x/y itself.
+    me.isMoving = false;
+    me.isBoosting = false;
+    me.speed = 0;
+    var broadcaster = controller.stage.broadcaster;
+    try { if (broadcaster && typeof broadcaster.move === 'function') broadcaster.move(false); } catch (_) {}
+    try { if (broadcaster && typeof broadcaster.boost === 'function') broadcaster.boost(false); } catch (_) {}
   }
 
-  function restoreSpeed() {
-    if (hadSavedSpeed) window.__playerSpeed = savedSpeed;
-    else {
-      try { delete window.__playerSpeed; } catch (_) { window.__playerSpeed = undefined; }
-    }
+  function resetVelocity() {
+    flightVX = 0;
+    flightVY = 0;
+  }
+
+  function updateFlight(controller, dt) {
+    var me = controller.me;
+    var boosting = boostHeld;
+    var maxSpeed = boosting ? BOOST_SPEED : FLIGHT_SPEED;
+    var targetVX = axis.x * maxSpeed;
+    var targetVY = axis.y * maxSpeed;
+    var rate = (axis.x || axis.y) ? ACCELERATION : BRAKING;
+    var amount = rate * dt;
+
+    // Match the mobile InvinciblePlayer physics: independent X/Y velocity,
+    // acceleration toward the joystick vector, and braking when released.
+    flightVX = moveToward(flightVX, targetVX, amount);
+    flightVY = moveToward(flightVY, targetVY, amount);
+
+    var roomW = Number(controller.logic.roomW) || Infinity;
+    var roomH = Number(controller.logic.roomH) || Infinity;
+    me.x = Math.max(12, Math.min(roomW - 12, me.x + flightVX * dt));
+    me.y = Math.max(12, Math.min(roomH - 12, me.y + flightVY * dt));
+
+    var speed = Math.hypot(flightVX, flightVY);
+    if (speed > 0.8) me.direction = Math.atan2(flightVY, flightVX) * 180 / Math.PI;
+
+    // Keep the standard scalar movement system from adding a second movement
+    // vector on top of the flight physics.
+    me.isMoving = false;
+    me.isBoosting = false;
+    me.speed = 0;
+    return { speed: speed, maxSpeed: maxSpeed };
   }
 
   function setAxisFromPointer(event) {
@@ -177,10 +187,23 @@
       dx = dx / length * max;
       dy = dy / length * max;
     }
-    axis.x = dx / max;
-    axis.y = dy / max;
+    var rawX = dx / max;
+    var rawY = dy / max;
+    var magnitude = Math.hypot(rawX, rawY);
+    if (magnitude > 1) {
+      rawX /= magnitude;
+      rawY /= magnitude;
+      magnitude = 1;
+    }
+    var adjusted = Math.max(0, magnitude - DEADZONE) / (1 - DEADZONE);
+    if (magnitude > 0) {
+      axis.x = rawX / magnitude * adjusted;
+      axis.y = rawY / magnitude * adjusted;
+    } else {
+      axis.x = 0;
+      axis.y = 0;
+    }
     knob.style.transform = 'translate(' + (axis.x * max) + 'px,' + (axis.y * max) + 'px)';
-    aim();
   }
 
   function resetStick() {
@@ -191,11 +214,10 @@
   }
 
   function stopBoost() {
-    if (!boostHeld) return;
     boostHeld = false;
+    boostPointer = null;
     boost.setAttribute('aria-pressed', 'false');
     root.classList.remove('if-boosting');
-    sendBoost(false);
   }
 
   function setEnabled(value) {
@@ -206,15 +228,20 @@
     if (!enabled) {
       resetStick();
       stopBoost();
-      sendMove(false);
-      currentSpeed = 0;
-      lastAim = null;
-      restoreSpeed();
+      resetVelocity();
+      var controller = getController();
+      if (controller) stopNativeMovement(controller);
       setStatus('Flight controls paused');
     } else {
+      resetVelocity();
       lastFrameTime = 0;
-      setStatus(getController() ? 'Flight controls active' : 'Join a game to fly');
-      aim();
+      var controller = getController();
+      if (controller) {
+        stopNativeMovement(controller);
+        setStatus('Flight controls active');
+      } else {
+        setStatus('Join a game to fly');
+      }
     }
   }
 
@@ -252,8 +279,6 @@
     boostHeld = true;
     boost.setAttribute('aria-pressed', 'true');
     root.classList.add('if-boosting');
-    sendBoost(true);
-    aim();
     setStatus('Boost engaged');
   }, { signal: events.signal });
 
@@ -278,31 +303,16 @@
       if (controller) {
         var dt = lastFrameTime ? Math.min((now - lastFrameTime) / 1000, 0.05) : 0;
         lastFrameTime = now;
-        var magnitude = Math.min(1, Math.hypot(axis.x, axis.y));
-        var targetSpeed = magnitude > 0.04 ? MAX_FLIGHT_SPEED * magnitude : 0;
-        var rate = targetSpeed > currentSpeed ? ACCELERATION : BRAKING;
-        var difference = targetSpeed - currentSpeed;
-        var change = rate * dt;
-        currentSpeed += Math.max(-change, Math.min(change, difference));
-        if (magnitude > 0.04) aim();
-
-        var speedRatio = Math.max(0.01, Math.min(1, currentSpeed / MAX_FLIGHT_SPEED));
-        window.__playerSpeed = BASE_SPEED * speedRatio;
-
-        if (currentSpeed > 0.8) {
-          sendMove(true);
-        } else {
-          currentSpeed = 0;
-          sendMove(false);
-        }
-        sendBoost(boostHeld);
-
-        var p = controller.player;
-        setStatus('FLIGHT ACTIVE  ·  X ' + Math.round(p.x) +
-          '  Y ' + Math.round(p.y) +
-          '  SPEED ' + Math.round(speedRatio * 100) + '%');
+        stopNativeMovement(controller);
+        var result = updateFlight(controller, dt);
+        var me = controller.me;
+        var percent = Math.round(Math.min(1, result.speed / result.maxSpeed) * 100);
+        setStatus('FLIGHT ACTIVE  ·  X ' + Math.round(me.x) +
+          '  Y ' + Math.round(me.y) + '  SPEED ' + Math.round(result.speed) +
+          (boostHeld ? '  BOOST' : ''));
       } else {
         lastFrameTime = now;
+        resetVelocity();
         setStatus('Waiting for active player…');
       }
     } else {
@@ -323,6 +333,6 @@
     console.log('[Invincible Flight] cleaned up');
   };
 
-  setStatus(canvas ? 'Ready. Enable flight to begin.' : 'Waiting for game canvas…');
+  setStatus('Ready. Enable flight to begin.');
   console.log('[Invincible Flight] loaded');
 })();
