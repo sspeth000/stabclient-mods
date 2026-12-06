@@ -2,7 +2,7 @@
   "manifestVersion": 1,
   "id": "invincible-flight",
   "name": "Invincible Flight",
-  "version": "0.2.0",
+  "version": "0.5",
   "author": "Bash",
   "description": "Adds touch-friendly flight controls with smooth acceleration, braking, and boost for the active StabFish player.",
   "entry": "main.js",
