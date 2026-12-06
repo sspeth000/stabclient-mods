@@ -21,6 +21,8 @@
   var hookedStage = null;
   var originalStageUpdate = null;
   var stageHadOwnUpdate = false;
+  var hookedLogic = null;
+  var originalMovePlayer = null;
   var FLIGHT_SPEED = 260;
   var BOOST_SPEED = 520;
   var ACCELERATION = 1800;
@@ -131,12 +133,19 @@
   // the actual on-screen character. Keep server position snapshots from
   // snapping that rendered character back while flight owns movement.
   function restoreStageHook() {
-    if (!hookedStage || !originalStageUpdate) return;
-    if (stageHadOwnUpdate) hookedStage.updatePlayerPosition = originalStageUpdate;
-    else delete hookedStage.updatePlayerPosition;
+    if (hookedStage && originalStageUpdate) {
+      if (stageHadOwnUpdate) hookedStage.updatePlayerPosition = originalStageUpdate;
+      else delete hookedStage.updatePlayerPosition;
+    }
     hookedStage = null;
     originalStageUpdate = null;
     stageHadOwnUpdate = false;
+
+    if (hookedLogic && originalMovePlayer) {
+      hookedLogic._movePlayer = originalMovePlayer;
+    }
+    hookedLogic = null;
+    originalMovePlayer = null;
   }
 
   function hookStagePositionUpdates(controller) {
@@ -155,7 +164,10 @@
           Number.isFinite(flightWorldX) && Number.isFinite(flightWorldY)) {
         var localState = Object.assign({}, state, {
           x: flightWorldX,
-          y: flightWorldY
+          y: flightWorldY,
+          direction: controller.visual.direction,
+          isMoving: true,
+          isBoosting: false
         });
         var result = original.call(this, localState);
         var model = controller.logic.players && controller.logic.players[controller.id];
@@ -169,6 +181,30 @@
     };
   }
 
+  function hookNativeMovement(controller) {
+    var logic = controller.logic;
+    if (hookedLogic === logic || typeof logic._movePlayer !== 'function') return;
+    if (hookedLogic && originalMovePlayer) hookedLogic._movePlayer = originalMovePlayer;
+
+    hookedLogic = logic;
+    originalMovePlayer = logic._movePlayer;
+    var original = originalMovePlayer;
+    logic._movePlayer = function (player, dt) {
+      if (enabled && player && player.id === controller.id &&
+          Number.isFinite(flightWorldX) && Number.isFinite(flightWorldY)) {
+        // Keep the game tick alive, but replace its local directional movement
+        // with the position produced by the independent flight integrator.
+        player.x = flightWorldX;
+        player.y = flightWorldY;
+        player.speed = 0;
+        player.isMoving = true;
+        player.isBoosting = false;
+        return;
+      }
+      return original.apply(this, arguments);
+    };
+  }
+
   function moveToward(value, target, amount) {
     if (value < target) return Math.min(value + amount, target);
     if (value > target) return Math.max(value - amount, target);
@@ -177,22 +213,14 @@
 
   function stopNativeMovement(controller) {
     if (!controller) return;
-    var me = controller.me;
-    var wasMoving = me.isMoving;
-    var wasBoosting = me.isBoosting;
-    // The game's own _movePlayer() exits before applying directional movement
-    // when isMoving is false. Flight then integrates x/y itself.
-    me.isMoving = false;
-    me.isBoosting = false;
-    me.speed = 0;
-    var broadcaster = controller.stage.broadcaster;
-    // Send stop commands only on the transition, not every animation frame.
-    try {
-      if (wasMoving !== false && broadcaster && typeof broadcaster.move === 'function') broadcaster.move(false);
-    } catch (_) {}
-    try {
-      if (wasBoosting !== false && broadcaster && typeof broadcaster.boost === 'function') broadcaster.boost(false);
-    } catch (_) {}
+    // Do not set isMoving=false: the bundle's _movePlayer() returns early in
+    // that state. Keep the player animated and let our _movePlayer hook own
+    // the local position update instead of native direction/speed movement.
+    controller.me.isMoving = true;
+    controller.me.isBoosting = false;
+    controller.me.speed = 0;
+    controller.visual.isMoving = true;
+    controller.visual.isBoosting = false;
   }
 
   function resetVelocity() {
@@ -308,6 +336,7 @@
         flightWorldX = Number(controller.visual.x) || 0;
         flightWorldY = Number(controller.visual.y) || 0;
         hookStagePositionUpdates(controller);
+        hookNativeMovement(controller);
         stopNativeMovement(controller);
         setStatus('Flight controls active');
       } else {
@@ -375,6 +404,7 @@
         var dt = lastFrameTime ? Math.min((now - lastFrameTime) / 1000, 0.05) : 0;
         lastFrameTime = now;
         hookStagePositionUpdates(controller);
+        hookNativeMovement(controller);
         stopNativeMovement(controller);
         var result = updateFlight(controller, dt);
         setStatus('FLIGHT ACTIVE  ·  X ' + Math.round(controller.visual.x) +
