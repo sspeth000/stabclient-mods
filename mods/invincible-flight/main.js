@@ -16,6 +16,11 @@
   var lastFrameTime = 0;
   var flightVX = 0;
   var flightVY = 0;
+  var flightWorldX = null;
+  var flightWorldY = null;
+  var hookedStage = null;
+  var originalStageUpdate = null;
+  var stageHadOwnUpdate = false;
   var FLIGHT_SPEED = 260;
   var BOOST_SPEED = 520;
   var ACCELERATION = 1800;
@@ -114,11 +119,54 @@
 
   function getController() {
     var stage = window.__stageControl;
-    var player = stage && stage.myPlayer;
+    var visual = stage && stage.myPlayer;
     var logic = stage && stage.broadcaster && stage.broadcaster.gameLogic;
-    var me = logic && logic.players && player && logic.players[player.id];
-    if (!stage || !stage.gameStarted || !player || !logic || !me) return null;
-    return { stage: stage, player: player, logic: logic, me: me };
+    var me = logic && logic.players && visual && logic.players[visual.id];
+    if (!stage || !stage.gameStarted || !visual || !logic || !me) return null;
+    return { stage: stage, visual: visual, logic: logic, me: me, id: visual.id };
+  }
+
+  // The bundle has two player objects: gameLogic.players[id] is the simulation
+  // record, while stage.myPlayer is the rendered player whose x/y setters move
+  // the actual on-screen character. Keep server position snapshots from
+  // snapping that rendered character back while flight owns movement.
+  function restoreStageHook() {
+    if (!hookedStage || !originalStageUpdate) return;
+    if (stageHadOwnUpdate) hookedStage.updatePlayerPosition = originalStageUpdate;
+    else delete hookedStage.updatePlayerPosition;
+    hookedStage = null;
+    originalStageUpdate = null;
+    stageHadOwnUpdate = false;
+  }
+
+  function hookStagePositionUpdates(controller) {
+    var stage = controller.stage;
+    if (hookedStage === stage) return;
+    restoreStageHook();
+    if (typeof stage.updatePlayerPosition !== 'function') return;
+
+    hookedStage = stage;
+    stageHadOwnUpdate = Object.prototype.hasOwnProperty.call(stage, 'updatePlayerPosition');
+    originalStageUpdate = stage.updatePlayerPosition;
+    var original = originalStageUpdate;
+
+    stage.updatePlayerPosition = function (state) {
+      if (enabled && state && state.id === controller.id &&
+          Number.isFinite(flightWorldX) && Number.isFinite(flightWorldY)) {
+        var localState = Object.assign({}, state, {
+          x: flightWorldX,
+          y: flightWorldY
+        });
+        var result = original.call(this, localState);
+        var model = controller.logic.players && controller.logic.players[controller.id];
+        if (model) {
+          model.x = flightWorldX;
+          model.y = flightWorldY;
+        }
+        return result;
+      }
+      return original.apply(this, arguments);
+    };
   }
 
   function moveToward(value, target, amount) {
@@ -154,6 +202,11 @@
 
   function updateFlight(controller, dt) {
     var me = controller.me;
+    var visual = controller.visual;
+    if (!Number.isFinite(flightWorldX) || !Number.isFinite(flightWorldY)) {
+      flightWorldX = Number(visual.x) || 0;
+      flightWorldY = Number(visual.y) || 0;
+    }
     var boosting = boostHeld;
     var maxSpeed = boosting ? BOOST_SPEED : FLIGHT_SPEED;
     var targetVX = axis.x * maxSpeed;
@@ -168,14 +221,19 @@
 
     var roomW = Number(controller.logic.roomW) || Infinity;
     var roomH = Number(controller.logic.roomH) || Infinity;
-    me.x = Math.max(12, Math.min(roomW - 12, me.x + flightVX * dt));
-    me.y = Math.max(12, Math.min(roomH - 12, me.y + flightVY * dt));
+    flightWorldX = Math.max(12, Math.min(roomW - 12, flightWorldX + flightVX * dt));
+    flightWorldY = Math.max(12, Math.min(roomH - 12, flightWorldY + flightVY * dt));
+
+    // Drive the rendered StageControl player, not just the hidden simulation
+    // record. Do not rotate or lean the character with the flight vector.
+    visual.x = flightWorldX;
+    visual.y = flightWorldY;
+    me.x = flightWorldX;
+    me.y = flightWorldY;
 
     var speed = Math.hypot(flightVX, flightVY);
-    if (speed > 0.8) me.direction = Math.atan2(flightVY, flightVX) * 180 / Math.PI;
 
-    // Keep the standard scalar movement system from adding a second movement
-    // vector on top of the flight physics.
+    // Prevent native simulation movement from adding another movement vector.
     me.isMoving = false;
     me.isBoosting = false;
     me.speed = 0;
@@ -238,12 +296,18 @@
       resetVelocity();
       var controller = getController();
       if (controller) stopNativeMovement(controller);
+      restoreStageHook();
+      flightWorldX = null;
+      flightWorldY = null;
       setStatus('Flight controls paused');
     } else {
       resetVelocity();
       lastFrameTime = 0;
       var controller = getController();
       if (controller) {
+        flightWorldX = Number(controller.visual.x) || 0;
+        flightWorldY = Number(controller.visual.y) || 0;
+        hookStagePositionUpdates(controller);
         stopNativeMovement(controller);
         setStatus('Flight controls active');
       } else {
@@ -310,11 +374,11 @@
       if (controller) {
         var dt = lastFrameTime ? Math.min((now - lastFrameTime) / 1000, 0.05) : 0;
         lastFrameTime = now;
+        hookStagePositionUpdates(controller);
         stopNativeMovement(controller);
         var result = updateFlight(controller, dt);
-        var me = controller.me;
-        setStatus('FLIGHT ACTIVE  ·  X ' + Math.round(me.x) +
-          '  Y ' + Math.round(me.y) + '  SPEED ' + Math.round(result.speed) +
+        setStatus('FLIGHT ACTIVE  ·  X ' + Math.round(controller.visual.x) +
+          '  Y ' + Math.round(controller.visual.y) + '  SPEED ' + Math.round(result.speed) +
           (boostHeld ? '  BOOST' : ''));
       } else {
         lastFrameTime = now;
@@ -332,6 +396,7 @@
     if (closed) return;
     closed = true;
     setEnabled(false);
+    restoreStageHook();
     events.abort();
     cancelAnimationFrame(raf);
     root.remove();
